@@ -9,6 +9,7 @@ import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
 import org.bukkit.block.data.BlockData;
 import org.bukkit.block.data.type.Stairs;
+import org.bukkit.block.data.type.Slab;
 import org.bukkit.command.*;
 import org.bukkit.entity.Player;
 import org.bukkit.event.*;
@@ -28,9 +29,10 @@ public final class TerrainTrail extends JavaPlugin implements Listener, TabCompl
         for(int i=0;i<THEME_SLOTS.length;i++)if(THEME_SLOTS[i]==slot)return Theme.values()[i];
         return null;
     }
-    private static final String[] CMDS={"wand","menu","points","remove","clear","undo"};
+    private static final String[] CMDS={"wand","menu","points","remove","clear","undo","redo"};
     private final Map<UUID,Sel> players=new HashMap<>();
-    private final Map<UUID,Deque<Plan>> history=new LinkedHashMap<>();
+    private final Map<TrailHistory.Key,TrailHistory.Stack> history=new LinkedHashMap<>();
+    private TrailHistory historyStore;
     private NamespacedKey wand;
     private Job job;
     private Job pendingUndo;
@@ -69,7 +71,8 @@ public final class TerrainTrail extends JavaPlugin implements Listener, TabCompl
     private boolean direct;
     static final class Sel {
         UUID world; final ArrayList<Route.P> points=new ArrayList<>();
-        boolean auto=true,curve=true,terraform=true,stairs=true,computing; int width=3,revision;
+        boolean auto=true,curve=true,terraform=true,computing; int width=3,revision;
+        TrailProfile profile=TrailProfile.MIXED;
         AutoTrail.Layout layout; String failure;
         long until, nextHint; Soil prepared; Theme chosen;
         void changed(){revision++; prepared=null; chosen=null;layout=null;computing=false;failure=null;until=0;}
@@ -83,12 +86,12 @@ public final class TerrainTrail extends JavaPlugin implements Listener, TabCompl
         Block block(World w){return w.getBlockAt(x,y,z);}
         String fmt(){return x+", "+y+", "+z;}
     }
-    record Cell(Pos pos,int dx,int dz,int lateral,boolean paved) {
-        Cell(Pos pos,int dx,int dz,int lateral){this(pos,dx,dz,lateral,false);}
+    record Cell(Pos pos,int dx,int dz,int lateral,boolean paved,boolean half) {
+        Cell(Pos pos,int dx,int dz,int lateral){this(pos,dx,dz,lateral,false,false);}
     }
-    record Soil(World w,List<Route.Step> steps,Map<Long,Cell> floor,List<Entry> terrain,int cuts,int fills,boolean stairs) {}
+    record Soil(World w,List<Route.Step> steps,Map<Long,Cell> floor,List<Entry> terrain,int cuts,int fills,TrailProfile profile) {}
     record Entry(Pos pos,BlockData old,BlockData next) {}
-    record Plan(World w,List<Entry> changes,List<Pos> trace,int cuts,int fills,int steps,String title) {}
+    record Plan(World w,List<Entry> changes,List<Pos> trace,int cuts,int fills,int steps,int slabs,String title) {}
     enum Theme {
         CASTLE("Medieval Stronghold",Material.STONE_BRICKS,Material.CRACKED_STONE_BRICKS,Material.MOSSY_STONE_BRICKS,Material.STONE_BRICK_STAIRS,Material.MOSSY_STONE_BRICK_STAIRS,Material.COBBLESTONE),
         ALPINE("Alpine Flagstones",Material.ANDESITE,Material.POLISHED_ANDESITE,Material.COBBLESTONE,Material.ANDESITE_STAIRS,Material.POLISHED_ANDESITE_STAIRS,Material.COBBLESTONE),
@@ -157,6 +160,31 @@ public final class TerrainTrail extends JavaPlugin implements Listener, TabCompl
                 default -> "Surface: "+a.name().toLowerCase(Locale.ROOT).replace('_',' ');
             };
         }
+        private static Material slabVariant(Material m){
+            String name=m.name();
+            if(name.endsWith("_STAIRS"))name=name.substring(0,name.length()-7);
+            else if(name.endsWith("_PLANKS"))name=name.substring(0,name.length()-7);
+            else if(m==Material.BRICKS)name="BRICK";
+            else if(m==Material.QUARTZ_BLOCK)name="QUARTZ";
+            else if(name.endsWith("_BRICKS")||name.endsWith("_TILES"))name=name.substring(0,name.length()-1);
+            return Material.getMaterial(name+"_SLAB");
+        }
+        BlockData tread(Cell c,int width,TrailProfile profile,BlockData before){
+            BlockData regular=surface(c,width,profile.useStairs()&&!c.half(),before);
+            if(regular instanceof Stairs)return regular;
+            Material slab=slabVariant(regular.getMaterial());
+            boolean accent=profile==TrailProfile.MIXED&&width>1&&c.lateral()>=width/2
+                &&slab!=null&&Math.floorMod(c.pos().x()+2*c.pos().z(),5)<2;
+            if(profile!=TrailProfile.SLABS&&!c.half()&&!accent)return regular;
+            if(slab==null){
+                int patch=Math.floorMod(c.pos().x()*31+c.pos().z()*17,7);
+                slab=slabVariant(patch<2?t:s);
+            }
+            if(slab==null)slab=Material.STONE_BRICK_SLAB;
+            Slab data=(Slab)slab.createBlockData();
+            data.setType(c.half()?Slab.Type.BOTTOM:Slab.Type.TOP);
+            return data;
+        }
         BlockData surface(Cell c,int width,boolean stairs,BlockData before){
             Pos p=c.pos(); int h=Math.floorMod(p.x()*73471^p.z()*52837^p.y()*14321,100);
             if(stairs && (c.dx()!=0||c.dz()!=0)){
@@ -214,12 +242,14 @@ public final class TerrainTrail extends JavaPlugin implements Listener, TabCompl
     private static final int[][] ADJ={{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
     @Override public void onEnable(){
         wand=new NamespacedKey(this,"wand");saveDefaultConfig();
+        historyStore=new TrailHistory(getDataFolder().toPath());
         terra=Math.clamp(getConfig().getInt("grading-limit",5),1,8);
         limit=Math.clamp(getConfig().getInt("max-changes",10000),500,18000);
         batch=Math.clamp(getConfig().getInt("blocks-per-tick",220),25,1000);
         direct=getConfig().getBoolean("build-on-style-click",true);
         Objects.requireNonNull(getCommand("terraintrail")).setTabCompleter(this);
         getServer().getPluginManager().registerEvents(this,this);
+        if(getConfig().getBoolean("check-for-updates",true))new UpdateChecker(this).start();
         getServer().getScheduler().runTaskTimer(this,this::tick,1,1);
     }
     @Override public void onDisable(){if(job!=null)rollback(job);if(pendingUndo!=null){release(pendingUndo);pendingUndo=null;}surveys.values().forEach(this::releaseSurvey);surveys.clear();players.forEach(this::savePoints);}
@@ -330,17 +360,23 @@ public final class TerrainTrail extends JavaPlugin implements Listener, TabCompl
                         throw bad("Use /terraintrail undo or /terraintrail undo safe.");
                     undo(p,args.length==2);
                 }
+                case "redo" -> {
+                    if(args.length!=1)throw bad("Use /terraintrail redo.");
+                    replay(p,false,true);
+                }
                 case "menu" -> {
                     if(s.auto&&!s.computing&&(s.failure!=null||s.until<clock))s.changed();
                     open(p,s);
                 }
-                default -> msg(p,"/terraintrail [wand | menu | points | remove | clear | undo]");
+                default -> msg(p,"/terraintrail [wand | menu | points | remove | clear | undo | redo]");
             }
         } catch(IllegalArgumentException ex){err(p,ex.getMessage());}
         return true;
     }
     @Override public List<String> onTabComplete(CommandSender s,Command c,String a,String[] args){
-        if(!s.hasPermission(PERM)||args.length!=1)return List.of();
+        if(!s.hasPermission(PERM))return List.of();
+        if(args.length==2&&args[0].equalsIgnoreCase("undo")&&"safe".startsWith(args[1].toLowerCase(Locale.ROOT)))return List.of("safe");
+        if(args.length!=1)return List.of();
         return Arrays.stream(CMDS).filter(x->x.startsWith(args[0].toLowerCase(Locale.ROOT))).toList();
     }
     void remove(Player p,Sel s){
@@ -481,7 +517,7 @@ public final class TerrainTrail extends JavaPlugin implements Listener, TabCompl
         var s=survey.sel;
         var points=survey.points;
         int revision=survey.rev;
-        var solver=Relief.captured(world,survey.snapshots,s.width,supports(),s.stairs,s.curve);
+        var solver=Relief.captured(world,survey.snapshots,s.width,supports(),s.profile.useStairs(),s.curve).profile(s.profile);
         var schedule=getServer().getScheduler();
         schedule.runTaskAsynchronously(this,()->{
             AutoTrail.Layout layout=null;String error=null;
@@ -559,7 +595,9 @@ public final class TerrainTrail extends JavaPlugin implements Listener, TabCompl
         i.setItem(TERRAIN,item(Material.GRASS_BLOCK,"Terrain • "+(s.auto?"Auto":s.terraform?"Grade":"Follow"),
             "Auto → Grade → Follow","Auto adjusts the grade and works around obstacles.",
             "Crosses water and lava and builds ledges along cliffs.","Support reach: "+supports()+" blocks down or 8 blocks to rock."));
-        i.setItem(RELIEF,item(Material.STONE_BRICK_STAIRS,"Vertical profile: "+(s.stairs?"Stairs":"Full blocks"),"Stairs face uphill."));
+        i.setItem(RELIEF,item(s.profile==TrailProfile.STAIRS?Material.STONE_BRICK_STAIRS:Material.STONE_BRICK_SLAB,
+            "Vertical profile: "+s.profile.label,"Click: Slabs + stairs → Slabs only → Stairs only.",
+            "Slabs smooth corners; stairs handle steeper climbs.","Width is maintained where the terrain allows."));
         if(s.computing)i.setItem(PREVIEW,item(Material.CLOCK,"Finding a route…","Checking slopes and obstacles."));
         else i.setItem(PREVIEW,item(warn==null?Material.SPYGLASS:Material.BARRIER,warn==null?"Inspect preview":"No clear route",
             warn==null?s.prepared.steps().size()+" cells • "+s.prepared.cuts()+" to clear • "+s.prepared.fills()+" to fill":warn,
@@ -588,7 +626,7 @@ public final class TerrainTrail extends JavaPlugin implements Listener, TabCompl
                 else if(n>=TRACE&&n<=RELIEF){
                     switch(n){case TRACE->s.curve=!s.curve;case WIDTH->s.width=s.width==5?1:s.width+2;
                         case TERRAIN->{if(s.auto){s.auto=false;s.terraform=true;}else if(s.terraform)s.terraform=false;else s.auto=true;}
-                        case RELIEF->s.stairs=!s.stairs;}
+                        case RELIEF->s.profile=s.profile.next();}
                     s.changed();open(p,s);
                 }
             }catch(IllegalArgumentException ex){err(p,ex.getMessage());}
@@ -609,7 +647,7 @@ public final class TerrainTrail extends JavaPlugin implements Listener, TabCompl
     }
     private Soil adaptiveSoil(World w,Sel s){
         if(s.layout==null)throw bad("Run /terraintrail again to find a route.");
-        var live=Relief.live(w,s.width,supports(),s.stairs,s.curve);
+        var live=Relief.live(w,s.width,supports(),s.profile.useStairs(),s.curve).profile(s.profile);
         Map<Long,Cell> floor=new LinkedHashMap<>();
         List<Entry> changes=new ArrayList<>();int cuts=0,fills=0;
         var air=Material.AIR.createBlockData();var support=Material.STONE.createBlockData();
@@ -618,7 +656,7 @@ public final class TerrainTrail extends JavaPlugin implements Listener, TabCompl
             loaded(w,x,z);
             AutoTrail.Fit now=live.fit(p);
             if(now==AutoTrail.NO||now.bottom()!=t.bottom()||now.top()!=t.top()||now.paved()!=t.paved())throw bad("The terrain changed near "+x+", "+y+", "+z+". Run /terraintrail again.");
-            floor.put(key(x,z),new Cell(new Pos(x,y,z),t.dx(),t.dz(),t.lateral(),t.paved()));
+            floor.put(key(x,z),new Cell(new Pos(x,y,z),t.dx(),t.dz(),t.lateral(),t.paved(),t.half()));
             if(t.paved())continue;
             for(int h=t.bottom();h<y;h++){
                 Pos at=new Pos(x,h,z);
@@ -650,7 +688,7 @@ public final class TerrainTrail extends JavaPlugin implements Listener, TabCompl
             all.put(at,new Entry(at,at.block(w).getBlockData(),ledgeStone(rock,at).createBlockData()));
         }
         if(all.size()+floor.size()>limit)throw bad("Terrain edits exceed "+limit+" blocks. Split the route into sections.");
-        return new Soil(w,s.layout.path(),floor,List.copyOf(all.values()),cuts,fills,s.stairs);
+        return new Soil(w,s.layout.path(),floor,List.copyOf(all.values()),cuts,fills,s.profile);
     }
     static Material ledgeStone(Material nearby,Pos p){
         double patch=Math.sin(.37*p.x()+.25*p.z()+.60*p.y())+.48*Math.cos(.51*p.z()-.32*p.x());
@@ -674,19 +712,22 @@ public final class TerrainTrail extends JavaPlugin implements Listener, TabCompl
             land[i]=ground(w,p.x(),p.y(),p.z(),tolerance+2);
             centers.put(key(p.x(),p.z()),land[i]);
         }
-        List<Route.Step> steps=Route.grade(route,land,tolerance,s.stairs);
+        List<Route.Step> steps=s.profile.shape(Route.grade(route,land,tolerance,s.profile.useStairs()),p->{
+            Integer base=centers.get(key(p.x(),p.z()));
+            return base!=null&&Math.abs(base-p.y())<=tolerance?6*Math.abs(base-p.y()):-1;
+        },p->false);
         LinkedHashMap<Long,Cell> deck=new LinkedHashMap<>();
         Map<Long,Integer> ord=new HashMap<>();
         int radius=s.width/2;
         for(int i=0;i<steps.size();i++){
             Route.P p=steps.get(i).p();
             long k=key(p.x(),p.z());ord.put(k,i);
-            deck.put(k,new Cell(new Pos(p.x(),p.y(),p.z()),steps.get(i).dx(),steps.get(i).dz(),0));
+            deck.put(k,new Cell(new Pos(p.x(),p.y(),p.z()),steps.get(i).dx(),steps.get(i).dz(),0,false,steps.get(i).half()));
         }
         for(int i=0;i<steps.size();i++){
             Route.Step step=steps.get(i);Route.P p=step.p();
             for(int x=-radius;x<=radius;x++)for(int z=-radius;z<=radius;z++){
-                if(x*x+z*z>radius*radius||x==0&&z==0)continue;
+                if(!TrailProfile.covers(x,z,radius)||x==0&&z==0)continue;
                 int distance=x*x+z*z;long k=key(p.x()+x,p.z()+z);
                 Cell old=deck.get(k);
                 if(old!=null&&Math.abs(ord.get(k)-i)>radius*2+2 && Math.abs(old.pos().y()-p.y())>1)
@@ -695,7 +736,7 @@ public final class TerrainTrail extends JavaPlugin implements Listener, TabCompl
                 int dx=step.dx(),dz=step.dz();
                 // Only extend a stair sideways. A ledge in front/behind is a flat edge of the path.
                 if(dx*x+dz*z!=0){dx=0;dz=0;}
-                deck.put(k,new Cell(new Pos(p.x()+x,p.y(),p.z()+z),dx,dz,distance));
+                deck.put(k,new Cell(new Pos(p.x()+x,p.y(),p.z()+z),dx,dz,distance,false,step.half()));
                 ord.put(k,i);
             }
         }
@@ -746,7 +787,7 @@ public final class TerrainTrail extends JavaPlugin implements Listener, TabCompl
                 throw bad("Unstable sand or gravel above "+p.fmt()+".");
             if(changes.size()+deck.size()>limit)throw bad("Too many block changes. Split the route into smaller sections.");
         }
-        return new Soil(w,steps,deck,List.copyOf(changes.values()),cuts,fills,s.stairs);
+        return new Soil(w,steps,deck,List.copyOf(changes.values()),cuts,fills,s.profile);
     }
     private void rejectFluid(World w,Pos p){
         if(fluid(p.block(w)))throw bad("Liquid or waterlogged block at "+p.fmt()+".");
@@ -790,25 +831,32 @@ public final class TerrainTrail extends JavaPlugin implements Listener, TabCompl
             }else entries.add(e);
         }
         ArrayList<Pos> trace=new ArrayList<>();
-        int stairs=0;
-        Map<Pos,BlockData> ramp=PathDetails.ramps(s,t);
+        int stairs=0,slabs=0;
         for(Cell cell:s.floor().values()){
             Pos p=cell.pos();
             trace.add(p);
             if(cell.paved())continue;
-            BlockData before=p.block(s.w()).getBlockData(),after=t.surface(cell,width,s.stairs(),before);
-            if(ramp.containsKey(p))after=ramp.get(p);
+            BlockData before=p.block(s.w()).getBlockData(),after=t.tread(cell,width,s.profile(),before);
             boolean heat=before.getMaterial()==Material.LAVA||after.getMaterial().isBurnable()&&heatMap.near(p);
             if(heat&&(before.getMaterial()==Material.LAVA||after.getMaterial().isBurnable())){
-                BlockData resistant=Theme.BASALTWALL.surface(cell,width,s.stairs(),before);
-                after=resistant;
+                if(before.getMaterial()==Material.LAVA&&!cell.half()&&s.profile()!=TrailProfile.SLABS)
+                    after=Theme.BASALTWALL.surface(cell,width,s.profile().useStairs(),before);
+                else {
+                    after=Theme.BASALTWALL.tread(cell,width,s.profile(),before);
+                    if(before.getMaterial()==Material.LAVA&&after instanceof Slab slab&&slab.getType()==Slab.Type.TOP)
+                        slab.setType(Slab.Type.DOUBLE);
+                }
             }
             if(!before.equals(after))entries.add(new Entry(p,before,after));
             if(after instanceof Stairs)stairs++;
+            if(after instanceof Slab)slabs++;
         }
         if(entries.size()<limit)entries.addAll(PathDetails.borders(s,t,width,limit-entries.size(),heatMap));
-        if(entries.size()>limit)throw bad("Too many block changes.");
-        return new Plan(s.w(),List.copyOf(entries),List.copyOf(trace),s.cuts(),s.fills(),stairs,t.title);
+        var unique=new LinkedHashMap<Pos,Entry>();
+        for(Entry edit:entries)unique.merge(edit.pos(),edit,(first,last)->new Entry(first.pos(),first.old(),last.next()));
+        unique.values().removeIf(edit->edit.old().equals(edit.next()));
+        if(unique.size()>limit)throw bad("Too many block changes.");
+        return new Plan(s.w(),List.copyOf(unique.values()),List.copyOf(trace),s.cuts(),s.fills(),stairs,slabs,t.title);
     }
     void build(Player p,Sel s,Theme t){
         if(job!=null||pendingUndo!=null)throw bad("A trail job is already running. Try again in a few seconds.");
@@ -829,27 +877,50 @@ public final class TerrainTrail extends JavaPlugin implements Listener, TabCompl
         p.closeInventory();s.changed();clearSurvey(p.getUniqueId());
         msg(p,"Building: "+t.title+" • "+plan.changes().size()+" block changes.");
     }
-    void undo(Player p,boolean cautious){
-        if(job!=null||pendingUndo!=null)throw bad("A trail job is running. Wait for it to finish before undoing.");
-        Deque<Plan> h=history.get(p.getUniqueId());
-        if(h==null||h.isEmpty())throw bad("Nothing to undo since the last restart.");
-        Plan orig=h.peekFirst();
-        if(!orig.w().equals(p.getWorld()))throw bad("Return to the world where the trail was built to undo it.");
-        ArrayList<Entry> reverse=new ArrayList<>();
-        for(Entry e:orig.changes().reversed())reverse.add(new Entry(e.pos(),e.next(),e.old()));
-        Plan plan=new Plan(orig.w(),List.copyOf(reverse),List.of(),0,0,0,orig.title());
-        Job work=new Job(p.getUniqueId(),plan,true);
-        work.overwrite=!cautious;
+    private TrailHistory.Stack stack(TrailHistory.Key key, World w) {
+        TrailHistory.Stack cached=history.get(key);if(cached!=null)return cached;
+        try{
+            var loaded=historyStore.load(key,w);
+            if(history.size()>=24)history.remove(history.keySet().iterator().next());
+            history.put(key,loaded);return loaded;
+        }catch(Exception ex){
+            getLogger().warning("Could not read the trail history: "+ex.getMessage());
+            throw bad("Trail history could not be read. The saved file was left intact.");
+        }
+    }
+    void undo(Player p,boolean cautious){replay(p,true,cautious);}
+    void replay(Player p,boolean backwards,boolean cautious){
+        if(job!=null||pendingUndo!=null)throw bad("A trail job is running. Wait for it to finish.");
+        var h=stack(new TrailHistory.Key(p.getUniqueId(),p.getWorld().getUID()),p.getWorld());
+        Plan orig=(backwards?h.undo():h.redo()).peekFirst();
+        if(orig==null)throw bad(backwards?"Nothing to undo in this world. Only jobs made with this version are kept through restarts.":"Nothing to redo in this world.");
+        var edits=new ArrayList<Entry>(orig.changes().size());
+        for(Entry e:orig.changes())edits.add(backwards?new Entry(e.pos(),e.next(),e.old()):e);
+        // Restore supports before their dependents and fluids after the bed.
+        edits.sort(Comparator.comparingInt((Entry e)->replayOrder(e.next()))
+            .thenComparingInt(e->e.next().getMaterial().isAir()?-e.pos().y():e.pos().y()));
+        Plan plan=new Plan(orig.w(),List.copyOf(edits),List.of(),0,0,0,0,orig.title());
+        Job work=new Job(p.getUniqueId(),plan,backwards?Run.UNDO:Run.REDO);
+        work.overwrite=backwards&&!cautious;
         LinkedHashSet<Long> chunks=new LinkedHashSet<>();
-        for(Entry e:reverse) chunks.add(key(e.pos().x()>>4,e.pos().z()>>4));
+        for(Entry e:edits)chunks.add(key(e.pos().x()>>4,e.pos().z()>>4));
         pendingUndo=work;
-        msg(p,"Restoring: "+orig.title()+". Checking the affected chunks first.");
+        msg(p,(backwards?"Restoring: ":"Rebuilding: ")+orig.title()+". Checking the affected chunks first.");
         loadUndoNext(p,work,chunks.iterator());
     }
+    private static int replayOrder(BlockData data){
+        Material m=data.getMaterial();
+        if(m.isAir())return 0;
+        if(m==Material.WATER||m==Material.LAVA||data instanceof org.bukkit.block.data.Waterlogged w&&w.isWaterlogged())return 3;
+        if(clearable(m)||m==Material.FARMLAND)return 2;
+        return 1;
+    }
+    enum Run { BUILD, UNDO, REDO }
     static final class Job {
-        final UUID owner; Plan plan; final boolean undo; boolean overwrite; final Set<Long> tickets=new HashSet<>();
-        int i;
-        Job(UUID owner,Plan plan,boolean undo){this.owner=owner;this.plan=plan;this.undo=undo;}
+        final UUID owner; Plan plan; final Run mode; boolean overwrite; final Set<Long> tickets=new HashSet<>();
+        final Map<Pos,BlockData> fringe=new LinkedHashMap<>();
+        int i;long verifyAt;TrailHistory.Stack history;
+        Job(UUID owner,Plan plan,Run mode){this.owner=owner;this.plan=plan;this.mode=mode;}
     }
     private void loadUndoNext(Player p,Job work,Iterator<Long> chunks){
         if(pendingUndo!=work||!isEnabled())return;
@@ -870,7 +941,7 @@ public final class TerrainTrail extends JavaPlugin implements Listener, TabCompl
             return;
         }
         pendingUndo=null;
-        if(!p.isOnline()||!p.hasPermission(PERM)){release(work);return;}
+        if(!p.isOnline()||!p.hasPermission(PERM)||!work.plan.w().equals(p.getWorld())){release(work);return;}
         try{
             if(work.overwrite){
                 int conflicts=prepareOverwrite(work);
@@ -897,24 +968,100 @@ public final class TerrainTrail extends JavaPlugin implements Listener, TabCompl
             // changes during execution. Never enlarge the original set of positions.
             refreshed.add(new Entry(pos,current,edit.next()));
         }
-        work.plan=new Plan(plan.w(),List.copyOf(refreshed),plan.trace(),plan.cuts(),plan.fills(),plan.steps(),plan.title());
+        work.plan=new Plan(plan.w(),List.copyOf(refreshed),plan.trace(),plan.cuts(),plan.fills(),plan.steps(),plan.slabs(),plan.title());
         return conflicts;
     }
-    private void start(Player p,Plan plan,boolean undo){begin(new Job(p.getUniqueId(),plan,undo));}
+    private void start(Player p,Plan plan,boolean undo){begin(new Job(p.getUniqueId(),plan,undo?Run.UNDO:Run.BUILD));}
     private void begin(Job work){
-        Plan plan=work.plan;boolean undo=work.undo;
+        Plan plan=work.plan;
         try {
-        for(Entry e:plan.changes()){
-            Pos pos=e.pos();loaded(plan.w(),pos.x(),pos.z());
-            if(!e.old().equals(pos.block(plan.w()).getBlockData()))
-                throw bad((undo?"A block changed after the job; safe undo stopped at ":"The terrain changed at ")+pos.fmt()+".");
-        }
+            work.history=stack(new TrailHistory.Key(work.owner,plan.w().getUID()),plan.w());
             for(Entry e:plan.changes()){
-                int x=e.pos().x()>>4,z=e.pos().z()>>4;
-                if(work.tickets.add(key(x,z)))hold(plan.w(),key(x,z));
+                Pos pos=e.pos();loaded(plan.w(),pos.x(),pos.z());
+                if(!e.old().equals(pos.block(plan.w()).getBlockData()))
+                    throw bad((work.mode==Run.UNDO?"A block changed after the job; safe undo stopped at ":
+                            work.mode==Run.REDO?"A block has changed since undo; redo stopped at ":"The terrain changed at ")+pos.fmt()+".");
+                if(pos.block(plan.w()).getState() instanceof org.bukkit.block.TileState)
+                    throw bad("A block with stored data must be preserved at "+pos.fmt()+".");
             }
+            for(Entry e:plan.changes())holdJob(work,e.pos());
+            if(work.mode==Run.BUILD) captureFringe(work);
             job=work;
         }catch(RuntimeException ex){release(work);throw ex;}
+    }
+    private void holdJob(Job job,Pos pos){
+        int x=pos.x()>>4,z=pos.z()>>4;
+        if(job.tickets.add(key(x,z)))hold(job.plan.w(),key(x,z));
+    }
+    private static boolean fragile(Material m){
+        return clearable(m)||m.hasGravity()||m==Material.FARMLAND||m==Material.WATER||m==Material.LAVA||
+            m==Material.DIRT_PATH||m==Material.GRASS_BLOCK||m==Material.MYCELIUM||m==Material.PODZOL;
+    }
+    private void captureFringe(Job work){
+        World w=work.plan.w();var footprint=new HashSet<Pos>();var checked=new HashSet<Pos>();var wetChecked=new HashSet<Pos>();
+        for(Entry e:work.plan.changes())footprint.add(e.pos());
+        for(Entry e:work.plan.changes()){
+            Pos p=e.pos();boolean wet=e.old().getMaterial()==Material.WATER||e.old().getMaterial()==Material.LAVA;
+            // Sample the stepped shoulder too: a grass or snow block
+            // beside a stair is often one full block below the edit.
+            for(int dx=-1;dx<=1;dx++)for(int dy=-2;dy<=2;dy++)for(int dz=-1;dz<=1;dz++){
+                if(Math.abs(dx)+Math.abs(dy)+Math.abs(dz)>3)continue;
+                Pos near=new Pos(p.x()+dx,p.y()+dy,p.z()+dz);
+                if(near.y()<w.getMinHeight()||near.y()>=w.getMaxHeight()||footprint.contains(near)||
+                        !w.isChunkLoaded(near.x()>>4,near.z()>>4))continue;
+                // Air only matters next to a possible fluid change; otherwise
+                // record blocks that can react when their support changes.
+                boolean first=checked.add(near);
+                if(!first&&(!wet||work.fringe.containsKey(near)||!wetChecked.add(near)))continue;
+                if(wet)wetChecked.add(near);
+                Block b=near.block(w);Material t=b.getType();
+                if((fragile(t)||wet&&t.isAir())&&!(b.getState() instanceof org.bukkit.block.TileState)){
+                    if(work.fringe.size()>=36000)return;
+                    work.fringe.put(near,b.getBlockData());holdJob(work,near);
+                }
+            }
+        }
+    }
+    private Plan recordActual(Job work){
+        Plan p=work.plan;var actual=new ArrayList<Entry>();
+        for(Entry e:p.changes()){
+            BlockData landed=e.pos().block(p.w()).getBlockData();
+            if(!landed.equals(e.old()))actual.add(new Entry(e.pos(),e.old(),landed));
+        }
+        for(var e:work.fringe.entrySet()){
+            Block b=e.getKey().block(p.w());BlockData before=e.getValue(),now=b.getBlockData();
+            if(!before.equals(now)&&!(b.getState() instanceof org.bukkit.block.TileState)
+                    &&(before.getMaterial()!=now.getMaterial()||!clearable(before.getMaterial())))
+                actual.add(new Entry(e.getKey(),before,now));
+            if(actual.size()==50000)break;
+        }
+        return new Plan(p.w(),List.copyOf(actual),p.trace(),p.cuts(),p.fills(),p.steps(),p.slabs(),p.title());
+    }
+    private void finishJob(Job work,Player player){
+        Plan plan=work.plan;
+        if(work.mode==Run.BUILD){
+            Plan recorded=recordActual(work);
+            if(!recorded.changes().isEmpty())work.history.built(recorded);
+        }else{
+            // Confirm the written result before moving the history cursor.
+            for(Entry e:plan.changes()){
+                Block b=e.pos().block(plan.w());
+                if(!b.getBlockData().equals(e.next()))
+                    throw bad("Terrain did not stay restored at "+e.pos().fmt()+". The history entry was retained.");
+            }
+            work.history.moved(work.mode==Run.UNDO);
+        }
+        try{historyStore.save(new TrailHistory.Key(work.owner,plan.w().getUID()),work.history);}
+        catch(Exception ex){
+            getLogger().warning("Could not save trail history: "+ex.getMessage());
+            if(player!=null)msg(player,"Trail history is available in memory only for this job.");
+        }
+        release(work);job=null;
+        if(player!=null)msg(player,switch(work.mode){
+            case UNDO -> "Trail and terrain restored. Run /terraintrail redo to rebuild it.";
+            case REDO -> "Trail rebuilt. Run /terraintrail undo to revert it.";
+            case BUILD -> "Trail complete: "+plan.steps()+" stair blocks, "+plan.slabs()+" slabs. Run /terraintrail undo to revert it.";
+        });
     }
     private void release(Job j){
         for(long k:j.tickets)drop(j.plan.w(),k);
@@ -957,14 +1104,8 @@ public final class TerrainTrail extends JavaPlugin implements Listener, TabCompl
                     b.setBlockData(e.next(),false);j.i++;
                 }
                 if(j.i==j.plan.changes().size()){
-                    release(j);job=null;
-                    if(j.undo){Deque<Plan> h=history.get(j.owner);if(h!=null){h.pollFirst();if(h.isEmpty())history.remove(j.owner);}}
-                    else{
-                        if(!history.containsKey(j.owner)&&history.size()>=24)history.remove(history.keySet().iterator().next());
-                        Deque<Plan> h=history.computeIfAbsent(j.owner,k->new ArrayDeque<>());
-                        h.addFirst(j.plan);while(h.size()>5)h.removeLast();
-                    }
-                    if(player!=null)msg(player,j.undo?"Trail restored.":"Trail complete: "+j.plan.steps()+" stair blocks. Run /terraintrail undo to revert it.");
+                    if(j.verifyAt==0)j.verifyAt=clock+3;
+                    if(clock>=j.verifyAt)finishJob(j,player);
                 }
             }catch(RuntimeException ex){
                 getLogger().warning("Trail job interrupted: "+ex.getMessage());rollback(j);
@@ -981,24 +1122,18 @@ public final class TerrainTrail extends JavaPlugin implements Listener, TabCompl
             int every=Math.max(1,path.size()/160);
             for(int i=0;i<path.size();i+=every){
                 Route.Step t=path.get(i); Route.P a=t.p();
-                double x=a.x()+.5,y=a.y()+1.18,z=a.z()+.5;
+                double x=a.x()+.5,y=a.y()+(t.half()?.68:1.18),z=a.z()+.5;
                 if(here.distanceSquared(new Location(p.getWorld(),x,y,z))>75*75)continue;
-                Particle.DustOptions dust=new Particle.DustOptions(t.dx()!=0||t.dz()!=0?Color.fromRGB(255,172,54):Color.fromRGB(86,224,132),.9f);
+                Particle.DustOptions dust=new Particle.DustOptions(t.dx()!=0||t.dz()!=0?Color.fromRGB(255,172,54):t.half()?Color.fromRGB(120,242,207):Color.fromRGB(86,224,132),.9f);
                 p.spawnParticle(Particle.DUST,x,y,z,1,0,0,0,0,dust);
-                int r=s.width/2;
-                if(!s.auto&&r>0&&i%2==0){
-                    Route.P b=path.get(i==0?1:i-1).p();int nx=b.z()-a.z(),nz=a.x()-b.x();
-                    for(int dir:new int[]{-1,1})p.spawnParticle(Particle.DUST,x+nx*r*dir,y,z+nz*r*dir,1,0,0,0,0,
-                        new Particle.DustOptions(Color.fromRGB(124,182,235),.65f));
-                }
             }
-            if(s.auto&&s.width>1){
+            if(s.width>1){
                 int i=0,stride=Math.max(1,(s.prepared.floor().size()-path.size()+179)/180);
                 var blue=new Particle.DustOptions(Color.fromRGB(124,182,235),.7f);
                 for(Cell cell:s.prepared.floor().values()){
                     if(cell.lateral()==0||i++%stride!=0)continue;
                     Pos b=cell.pos();
-                    double x=b.x()+.5,y=b.y()+1.13,z=b.z()+.5;
+                    double x=b.x()+.5,y=b.y()+(cell.half()?.63:1.13),z=b.z()+.5;
                     if(here.distanceSquared(new Location(p.getWorld(),x,y,z))<=75*75)
                         p.spawnParticle(Particle.DUST,x,y,z,1,0,0,0,0,blue);
                 }

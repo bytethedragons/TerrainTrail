@@ -1,5 +1,5 @@
 name: TerrainTrail
-version: 1.0.0
+version: 1.1.0
 main: io.github.bytethedragons.terraintrail.TerrainTrail
 api-version: '26.4'
 description: Design and build terrain-aware trails, stairs and crossings for Minecraft Paper.
@@ -7,8 +7,11 @@ commands:
   terraintrail:
     aliases: [trail, tt]
     description: Mark waypoints, preview a route and build a trail.
-    usage: /terraintrail [wand | menu | points | remove | clear | undo]
+    usage: /terraintrail [wand | menu | points | remove | clear | undo | redo]
 permissions:
   terraintrail.build:
     description: Allows trusted builders to edit terrain with TerrainTrail.
+    default: op
+  terraintrail.update.notify:
+    description: Shows a GitHub update notice when joining.
     default: op

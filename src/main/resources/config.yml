@@ -5,3 +5,5 @@ grading-limit: 5
 build-on-style-click: true
 blocks-per-tick: 220
 max-changes: 10000
+# Check the public GitHub releases in the background. Never downloads or installs a plugin.
+check-for-updates: true

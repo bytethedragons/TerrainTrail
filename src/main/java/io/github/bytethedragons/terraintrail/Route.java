@@ -6,7 +6,9 @@ public final class Route {
     private Route() {}
     public record P(int x, int y, int z) {}
     /** Stair in the higher floor cell, oriented from its lower neighbor uphill. */
-    public record Step(P p, int dx, int dz) {}
+    public record Step(P p, int dx, int dz, boolean half) {
+        public Step(P p,int dx,int dz){this(p,dx,dz,false);}
+    }
     private record V(double x, double y, double z) {
         static V of(P p) { return new V(p.x,p.y,p.z); }
         V mix(V b, double t) { return new V(x+(b.x-x)*t,y+(b.y-y)*t,z+(b.z-z)*t); }

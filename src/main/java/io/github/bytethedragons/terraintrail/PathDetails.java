@@ -22,51 +22,6 @@ final class PathDetails {
     private static final Set<Material> PLANT_SOIL=Set.of(Material.GRASS_BLOCK,Material.DIRT,Material.COARSE_DIRT,
             Material.ROOTED_DIRT,Material.PODZOL,Material.MOSS_BLOCK,Material.PALE_MOSS_BLOCK);
     static long key(int x,int z){return ((long)x<<32)^(z&0xffffffffL);}
-    private static Material paving(Theme theme){
-        return switch(theme){
-            case CALCRAMP -> Material.SMOOTH_SANDSTONE_SLAB;
-            case LOOKOUT -> Material.POLISHED_ANDESITE_SLAB;
-            case MILL -> Material.SPRUCE_SLAB;
-            case BATH -> Material.SMOOTH_QUARTZ_SLAB;
-            default -> null;
-        };
-    }
-    static Map<Pos,BlockData> ramps(Soil s,Theme theme){
-        Material material=paving(theme);
-        if(material==null)return Map.of();
-        LinkedHashMap<Pos,BlockData> out=new LinkedHashMap<>();
-        var axis=s.steps();
-        // Keep full height across level stretches; the slab bevel stays on
-        // exposed edges. On slopes, use a bottom slab only when the high cell
-        // meets a landing. Consecutive rises need stairs to remain walkable.
-        for(Cell cell:s.floor().values()){
-            if(!cell.paved()&&(!s.stairs() || cell.dx()==0&&cell.dz()==0)){
-                Slab slab=(Slab)material.createBlockData();slab.setType(Slab.Type.TOP);
-                out.put(cell.pos(),slab);
-            }
-        }
-        if(!s.stairs())return out;
-        for(int i=1;i<axis.size()-1;i++){
-            var mid=axis.get(i);var now=mid.p();var left=axis.get(i-1);var right=axis.get(i+1);
-            if(mid.dx()==0&&mid.dz()==0)continue;
-            boolean climbsFromLeft=left.p().y()+1==now.y()&&right.p().y()==now.y();
-            boolean climbsFromRight=right.p().y()+1==now.y()&&left.p().y()==now.y();
-            if(!climbsFromLeft&&!climbsFromRight)continue;
-            // Keep stairs at sharp bends and at changes of longitudinal grade.
-            if(now.x()-left.p().x()!=right.p().x()-now.x()||now.z()-left.p().z()!=right.p().z()-now.z())continue;
-            // Adjacent lower cell must be a full-height tread when approached;
-            // adjacent landing offers the second half-block rise.
-            for(int j=-2;j<=2;j++){
-                int x=now.x()+j*mid.dz(),z=now.z()-j*mid.dx();
-                Cell c=s.floor().get(key(x,z));
-                if(c!=null&&!c.paved()&&c.pos().y()==now.y()&&c.dx()==mid.dx()&&c.dz()==mid.dz()){
-                    Slab slab=(Slab)material.createBlockData();slab.setType(Slab.Type.BOTTOM);
-                    out.put(c.pos(),slab);
-                }
-            }
-        }
-        return out;
-    }
     private static Material border(Theme t,int x,int z,int index){
         int patch=Math.floorMod(x*11+z*13+index/3,23);
         int rhythm=Math.floorMod(index,13);

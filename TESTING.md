@@ -1,10 +1,10 @@
-# Compatibility tests
+# TerrainTrail 1.1.0 verification
 
-TerrainTrail 1.0.0 was tested with the same JAR on Java 25:
+Tested with the same JAR and Java 25.
 
-| Server | Build | Result |
-| --- | --- | --- |
-| Paper 26.4 | 71 | 9 integration scenarios passed |
-| Paper 26.4.1 | 75 | 9 integration scenarios passed |
+| Paper | Scenarios |
+| --- | --- |
+| 26.4 build 71 | All three slope profiles via the in-game inventory event; nine water, lava, and vegetation regression scenarios |
+| 26.4.1 build 75 | All three slope profiles via the in-game inventory event |
 
-The integration tests marked and previewed trails, built flat crossings in widths of 1, 3 and 5, checked vegetation clearing and fire-resistant surfaces, and verified undo against 72,828 block states per server version. Each run used an isolated test world. Planner tests also covered curves, slopes, rock ledges and approach to existing full-block pavement.
+The native fixture builds five-wide slopes, checks each placed block, compares exact terrain states after undo, reopens the serialized history from disk, verifies redo and undo again, and checks that redo refuses later edits. The mixed-profile fixture simulates a grass/snow change beside the footprint and validates that undo restores both. These fixtures used isolated test worlds, not a live multiplayer world. Planner tests cover slope width 1/3/5, curves, cliffs and preserved entrances; the GitHub checker is tested using controlled public-release API responses, not a live future release.

@@ -1,3 +1,12 @@
+## 1.1.0
+- Undo restores the recorded terrain, fills, supports and borders in a stable order and checks the result.
+- Add safe `/tt redo`, with per-player/per-world undo and redo history saved across restarts.
+- Optional asynchronous release notifications from GitHub; no automatic installation.
+- Three vertical profiles in the menu: mixed, slabs only, stairs only.
+- Half-block grading in the slab-only profile; mixed half-height landings can continue through corners.
+- Wider, connected shoulders through turns with narrower local fallback around obstacles.
+- Preview respects half-block elevations and reports separate slab and stair totals after construction.
+
 # Changelog
 
 ## 1.0.0

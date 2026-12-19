@@ -12,8 +12,10 @@ final class AutoTrail {
         Fit(int cost,int bottom,int top){this(cost,bottom,top,List.of(),false);}
         Fit(int cost,int bottom,int top,List<P> spur){this(cost,bottom,top,spur,false);}
     }
-    record Tile(P p,int dx,int dz,int lateral,int bottom,int top,boolean paved) {
-        Tile(P p,int dx,int dz,int lateral,int bottom,int top){this(p,dx,dz,lateral,bottom,top,false);}
+    record Tile(P p,int dx,int dz,int lateral,int bottom,int top,boolean paved,boolean half) {
+        Tile(P p,int dx,int dz,int lateral,int bottom,int top,boolean paved){this(p,dx,dz,lateral,bottom,top,paved,false);}
+        int height(){return TrailProfile.height(p.y(),half);}
+        Tile(P p,int dx,int dz,int lateral,int bottom,int top){this(p,dx,dz,lateral,bottom,top,false,false);}
     }
     record Shelf(P anchor,List<P> blocks,int reach) {}
     record Layout(List<Step> path,List<Tile> deck,List<P> anchors,int missing,Map<P,P> rock,Set<P> rockAnchors,int shelves,int reroutes) {}
@@ -23,6 +25,8 @@ final class AutoTrail {
     static final int SHELF_REACH=8;
     final Probe probe;
     final boolean stairs,curve;
+    private TrailProfile profile=TrailProfile.STAIRS;
+    AutoTrail profile(TrailProfile mode){profile=mode;return this;}
     int expanded,reads,serial;
     final Map<Long,byte[]> columns=new HashMap<>();
     final Map<P,Fit> fits=new HashMap<>();
@@ -365,24 +369,35 @@ final class AutoTrail {
             P lower=!stairs?p:a.y()<p.y()?a:b.y()<p.y()?b:p;
             int dx=p.x()-lower.x(),dz=p.z()-lower.z();
             steps.add(new Step(p,dx,dz));
-            Fit f=fit(p);
-            deck.put(key(p),new Tile(p,dx,dz,0,f.bottom(),f.top(),f.paved()));
+        }
+        steps=profile.shape(steps,p->fit(p).cost(),p->fit(p).paved());
+        for(Step s:steps){
+            P p=s.p();Fit f=fit(p);
+            deck.put(key(p),new Tile(p,s.dx(),s.dz(),0,f.bottom(),f.top(),f.paved(),s.half()));
         }
         // Allocate the shoulders after fixing the spine. Never replace a centre cell.
         for(int r=1;r<=radius;r++)for(Step s:steps){
             P p=s.p();
             for(int dx=-r;dx<=r;dx++)for(int dz=-r;dz<=r;dz++){
                 int d=dx*dx+dz*dz;
-                if(d>r*r||d<=(r-1)*(r-1))continue;
+                if(!TrailProfile.covers(dx,dz,r)||d==0||(r>1&&TrailProfile.covers(dx,dz,r-1)))continue;
                 int x=p.x()+dx,z=p.z()+dz;
                 long k=key(x,z);wanted.add(k);
                 Tile old=deck.get(k);
                 if(old!=null&&old.lateral()<=d)continue;
-                if(r>1&&!deck.containsKey(key(x-Integer.signum(dx),z))&&!deck.containsKey(key(x,z-Integer.signum(dz))))continue;
-                P q=new P(x,p.y(),z);Fit f=fit(q);
-                if(f==NO)continue;
+                P q=new P(x,p.y(),z);Fit f=fit(q);boolean half=s.half();
+                if((f==NO||f.paved()&&half)&&profile!=TrailProfile.STAIRS&&(s.dx()==0&&s.dz()==0)){
+                    int h=TrailProfile.height(p.y(),half);
+                    for(int offset:new int[]{1,-1}){
+                        int alt=h+offset;P a=new P(x,TrailProfile.floor(alt),z);Fit option=fit(a);
+                        if(option!=NO&&(!option.paved()||!TrailProfile.half(alt))){
+                            q=a;f=option;half=TrailProfile.half(alt);break;
+                        }
+                    }
+                }
+                if(f==NO||f.paved()&&half)continue;
                 boolean parallel=dx*s.dx()+dz*s.dz()==0;
-                deck.put(k,new Tile(q,!f.paved()&&parallel?s.dx():0,!f.paved()&&parallel?s.dz():0,d,f.bottom(),f.top(),f.paved()));
+                deck.put(k,new Tile(q,!f.paved()&&parallel?s.dx():0,!f.paved()&&parallel?s.dz():0,d,f.bottom(),f.top(),f.paved(),half));
             }
         }
         return reconcile(steps,anchors,deck,wanted);
@@ -409,18 +424,27 @@ final class AutoTrail {
         }
         // Inner shoulders before outer shoulders. A removed row may not leave
         // disconnected islands or a ledge two blocks higher across a hairpin.
-        var candidates=deck.values().stream().filter(t->t.lateral()!=0)
-            .sorted(Comparator.comparingInt(Tile::lateral)).toList();
+        var candidates=new ArrayList<>(deck.values().stream().filter(t->t.lateral()!=0)
+            .sorted(Comparator.comparingInt(Tile::lateral)).toList());
         var finished=new LinkedHashMap<Long,Tile>(centre);
-        for(Tile tile:candidates){
-            long k=key(tile.p());
-            if(!touchesDeck(tile.p(),finished)){deck.remove(k);continue;}
-            if(!fit(tile.p()).spur().isEmpty()){
-                Shelf arm=alternateShelf(tile.p(),q->interferes(q,deck));
-                if(arm==null){deck.remove(k);continue;}
-                remember(arm,rock,rockAnchors);shelves++;
+        // Diagonal corner cells may need a neighboring shoulder before they
+        // connect. Retry those cells instead of leaving a notch in the bend.
+        for(int pass=0;pass<=radius*2&&!candidates.isEmpty();pass++){
+            var delayed=new ArrayList<Tile>();int linked=0;
+            for(Tile tile:candidates){
+                long k=key(tile.p());
+                if(!touchesSurface(tile,finished,profile)){delayed.add(tile);continue;}
+                if(!fit(tile.p()).spur().isEmpty()){
+                    Shelf arm=alternateShelf(tile.p(),q->interferes(q,deck));
+                    if(arm==null){delayed.add(tile);continue;}
+                    remember(arm,rock,rockAnchors);shelves++;
+                }
+                finished.put(k,tile);linked++;
             }
-            finished.put(k,tile);
+            candidates=delayed;
+            if(linked==0&&pass==0){for(Tile tile:delayed)deck.remove(key(tile.p()));break;}
+            if(linked==0)break;
+            if(pass==radius)for(Tile tile:delayed)deck.remove(key(tile.p()));
         }
         var missing=new HashSet<Long>(wanted);
         missing.addAll(proposed.keySet());
@@ -431,6 +455,23 @@ final class AutoTrail {
     static void remember(Shelf arm,Map<P,P> rock,Set<P> rockAnchors){
         for(P q:arm.blocks())rock.putIfAbsent(q,arm.anchor());
         rockAnchors.add(arm.anchor());
+    }
+    static boolean touchesSurface(Tile tile,Map<Long,Tile> deck,TrailProfile profile){
+        P p=tile.p();
+        for(int[] d:DIR){
+            Tile join=deck.get(key(p.x()+d[0],p.z()+d[1]));
+            if(join==null)continue;
+            int delta=Math.abs(tile.height()-join.height());
+            if(delta<=1) return true;
+            if(delta==2&&profile!=TrailProfile.SLABS){
+                Tile higher=tile.height()>join.height()?tile:join;
+                Tile lower=higher==tile?join:tile;
+                if(higher.dx()==higher.p().x()-lower.p().x()&&higher.dz()==higher.p().z()-lower.p().z())return true;
+                // Two adjacent stair treads in the same flight may be
+                // approached from either connecting section of the deck.
+            }
+        }
+        return false;
     }
     static boolean touchesDeck(P p,Map<Long,Tile> deck){
         for(int[] d:DIR){

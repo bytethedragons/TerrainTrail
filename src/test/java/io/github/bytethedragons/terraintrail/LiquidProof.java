@@ -9,17 +9,17 @@ import org.bukkit.entity.Player;
 import org.bukkit.inventory.*;
 import org.bukkit.plugin.java.JavaPlugin;
 
-public final class LiquidProof extends JavaPlugin {
-    private static final int X=96,Y=76,Z=96;
-    private World w;
-    private JavaPlugin target;
-    private Player player;
-    private Object settings;
+public class LiquidProof extends JavaPlugin {
+    protected static final int X=96,Y=76,Z=96;
+    protected World w;
+    protected JavaPlugin target;
+    protected Player player;
+    protected Object settings;
     private final UUID uuid=UUID.randomUUID();
-    private final AtomicReference<Inventory> menu=new AtomicReference<>();
-    private final Map<Block,BlockData> baseline=new LinkedHashMap<>();
-    private final Map<Block,BlockData> planned=new LinkedHashMap<>();
-    private final List<String> dialogs=new ArrayList<>();
+    protected final AtomicReference<Inventory> menu=new AtomicReference<>();
+    protected final Map<Block,BlockData> baseline=new LinkedHashMap<>();
+    protected final Map<Block,BlockData> planned=new LinkedHashMap<>();
+    protected final List<String> dialogs=new ArrayList<>();
     private int index=0, polls, total, finished;
     record Test(String name,Material fluid,int depth,int width,boolean initialAuto,boolean nearOnly, String theme) {}
     private final List<Test> tests=List.of(
@@ -56,7 +56,7 @@ public final class LiquidProof extends JavaPlugin {
     void start()throws Exception{
         w=getServer().getWorlds().getFirst();w.setGameRule(GameRules.RANDOM_TICK_SPEED,0);
         target=(JavaPlugin)getServer().getPluginManager().getPlugin("TerrainTrail");
-        yes(target!=null&&target.isEnabled()&&target.getDescription().getVersion().equals("1.0.0"),"Plugin loaded");
+        yes(target!=null&&target.isEnabled()&&target.getDescription().getVersion().equals("1.1.0"),"Plugin loaded");
         for(int cx=4;cx<=9;cx++)for(int cz=4;cz<=8;cz++){w.getChunkAt(cx,cz);w.addPluginChunkTicket(cx,cz,this);}
         player=(Player)Proxy.newProxyInstance(getClassLoader(),new Class<?>[]{Player.class},(a,m,q)->switch(m.getName()){
             case "getUniqueId"->uuid;
