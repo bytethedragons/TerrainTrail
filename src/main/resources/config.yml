@@ -1,0 +1,7 @@
+# Grade mode can cut or fill by up to this many blocks (1–8).
+# Follow mode allows only one block of vertical adjustment per column.
+grading-limit: 5
+# Set to false to require a second confirmation after picking a style.
+build-on-style-click: true
+blocks-per-tick: 220
+max-changes: 10000
